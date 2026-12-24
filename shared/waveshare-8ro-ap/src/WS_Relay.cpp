@@ -66,6 +66,11 @@ void RelayFailTask(void *parameter) {
 void Relay_Init(void)
 {
   TCA9554PWR_Init(0x00, 0x00);
+  Relay_StartFailureMonitor();
+}
+
+void Relay_StartFailureMonitor(void)
+{
   xTaskCreatePinnedToCore(
     RelayFailTask,
     "RelayFailTask",

@@ -43,6 +43,7 @@ typedef enum {
 extern bool Relay_Flag[8];  // Relay current status flag
 
 void Relay_Init(void);
+void Relay_StartFailureMonitor(void);
 bool Relay_Closs(uint8_t CHx);
 bool Relay_Open(uint8_t CHx);
 bool Relay_CHx_Toggle(uint8_t CHx);
