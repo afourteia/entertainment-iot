@@ -15,8 +15,8 @@
 
 #include <ETH.h>
 
-#ifndef ETH_PHY_W5500
-#error "This Waveshare W5500 Ethernet module requires Arduino-ESP32 3.x or newer. Use the pioarduino espressif32 platform in platformio.ini."
+#if !defined(CONFIG_ETH_SPI_ETHERNET_W5500) || !CONFIG_ETH_SPI_ETHERNET_W5500
+#error "This Waveshare Ethernet module requires W5500 SPI Ethernet support in Arduino-ESP32."
 #endif
 
 static bool s_eth_connected = false;

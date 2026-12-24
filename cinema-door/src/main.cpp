@@ -1,41 +1,61 @@
 #include <Arduino.h>
 #include <WebServer.h>
-#include "WS_ETH.h"
-
-#include "I2C_Driver.h"
-#include "WS_GPIO.h"
-#include "WS_Relay.h"
-
-#ifndef ETH_HOSTNAME
-#define ETH_HOSTNAME "cinema-door-iot"
-#endif
+#include <esp_task_wdt.h>
+#include <mutex>
+#include "door_hardware.h"
 
 namespace {
-constexpr uint8_t kDoorRelayChannel = 1;
 constexpr uint32_t kDefaultOpenSeconds = 10;
 constexpr uint32_t kMaxOpenSeconds = 120;
 
 WebServer server(80);
-bool doorOpen = false;
-bool keepDoorOpen = false;
-uint32_t closeAtMs = 0;
+enum class Mode { Off, Timed, Held };
 
-void forceRelaysOff() {
-  Relay_CHxs_PinState(0x00);
-  for (uint8_t i = 0; i < 8; i++) {
-    Relay_Flag[i] = false;
+struct DoorState {
+  Mode mode = Mode::Off;
+  uint32_t closeAtMs = 0;
+};
+
+std::mutex doorMutex;
+DoorState door;
+
+DoorState currentDoor() {
+  std::lock_guard<std::mutex> lock(doorMutex);
+  return door;
+}
+
+bool setDoor(Mode mode, uint32_t seconds = 0) {
+  std::lock_guard<std::mutex> lock(doorMutex);
+  if (!ethernetReady()) {
+    return false;
+  }
+  writeDoorRelay(mode != Mode::Off);
+  door.mode = mode;
+  door.closeAtMs = millis() + seconds * 1000UL;
+  return true;
+}
+
+void serviceDoor(bool failOff) {
+  std::lock_guard<std::mutex> lock(doorMutex);
+  const bool expired = door.mode == Mode::Timed && static_cast<int32_t>(millis() - door.closeAtMs) >= 0;
+  if (door.mode != Mode::Off && (expired || failOff)) {
+    writeDoorRelay(false);
+    door = {};
   }
 }
 
-void setDoorRelay(bool state) {
-  if (Relay_Flag[kDoorRelayChannel - 1] != state) {
-    Relay_CHx(kDoorRelayChannel, state);
-    Relay_Flag[kDoorRelayChannel - 1] = state;
+// Enforce shutdown independently of HTTP and SPI, even for a held relay.
+void relayTask(void *) {
+  ESP_ERROR_CHECK(esp_task_wdt_add(nullptr));
+  for (;;) {
+    ESP_ERROR_CHECK(esp_task_wdt_reset());
+    serviceDoor(ethernetFailed());
+    delay(10);
   }
-  doorOpen = state;
 }
 
 void sendJson(int code, const String &body) {
+  recordHttpTraffic();
   server.sendHeader("Cache-Control", "no-store");
   server.send(code, "application/json", body);
 }
@@ -108,17 +128,10 @@ void handleOpen() {
     return;
   }
 
-  if (hasKeepOpenArg && requestedKeepOpen) {
-    keepDoorOpen = true;
-    closeAtMs = 0;
-    setDoorRelay(true);
-
-    sendJson(200, "{\"relay\":1,\"open\":true,\"keepOpen\":true,\"seconds\":null}");
-    return;
-  }
-
-  if (!hasKeepOpenArg && keepDoorOpen) {
-    setDoorRelay(true);
+  if (requestedKeepOpen || (!hasKeepOpenArg && currentDoor().mode == Mode::Held)) {
+    if (!setDoor(Mode::Held)) {
+      return;
+    }
     sendJson(200, "{\"relay\":1,\"open\":true,\"keepOpen\":true,\"seconds\":null}");
     return;
   }
@@ -129,9 +142,9 @@ void handleOpen() {
     return;
   }
 
-  keepDoorOpen = false;
-  setDoorRelay(true);
-  closeAtMs = millis() + seconds * 1000UL;
+  if (!setDoor(Mode::Timed, seconds)) {
+    return;
+  }
 
   String json = "{";
   json += "\"relay\":1,\"open\":true,\"keepOpen\":false,\"seconds\":";
@@ -141,28 +154,19 @@ void handleOpen() {
 }
 
 void handleStatus() {
+  const DoorState state = currentDoor();
   String json = "{";
   json += "\"ok\":true,\"role\":\"cinema-door\",\"uptimeMs\":";
   json += String(millis());
   json += ",\"open\":";
-  json += (doorOpen ? "true" : "false");
+  json += (state.mode != Mode::Off ? "true" : "false");
   json += ",\"keepOpen\":";
-  json += (keepDoorOpen ? "true" : "false");
+  json += (state.mode == Mode::Held ? "true" : "false");
   json += "}";
   sendJson(200, json);
 }
 
 void handleNotFound() { sendError(404, "Not found"); }
-
-void connectEthernet() {
-  WS_ETH_Init(ETH_HOSTNAME);
-  if (WS_ETH_connected()) {
-    IPAddress ip = WS_ETH_localIP();
-    printf("Ethernet connected: %d.%d.%d.%d\r\n", ip[0], ip[1], ip[2], ip[3]);
-  } else {
-    printf("Ethernet did not get an IP\r\n");
-  }
-}
 
 void configureHttpServer() {
   server.on("/", HTTP_GET, handleStatus);
@@ -170,28 +174,40 @@ void configureHttpServer() {
   server.on("/open", HTTP_GET, handleOpen);
   server.onNotFound(handleNotFound);
   server.begin();
-  printf("HTTP server started on port 80\r\n");
+  Serial.println("HTTP server started on port 80");
 }
 
-void tickDoorAutoClose() {
-  if (!keepDoorOpen && doorOpen && static_cast<int32_t>(millis() - closeAtMs) >= 0) {
-    setDoorRelay(false);
-  }
-}
 }  // namespace
 
 void setup() {
+#ifdef CINEMA_ENC28J60
+  // The TX activity LED doubles as the heartbeat. Buffer complete pulses
+  // so the HTTP and relay tasks can keep running during transmission.
+  Serial.setTxBufferSize(512);
+  Serial.begin(9600);
+#else
   Serial.begin(115200);
-  GPIO_Init();
-  I2C_Init();
-  Relay_Init();
-  forceRelaysOff();
+#endif
+  initDoorRelay();
   connectEthernet();
+  if (xTaskCreate(relayTask, "doorRelay", 4096, nullptr, 2, nullptr) != pdPASS) {
+    Serial.println("Cannot start relay task, restarting with relay off");
+    delay(1000);
+    ESP.restart();
+  }
   configureHttpServer();
 }
 
 void loop() {
-  server.handleClient();
-  tickDoorAutoClose();
+  pollEthernet();
+  if (ethernetReady()) {
+    server.handleClient();
+  } else {
+    // Drop queued commands while the link is unstable. A brief outage
+    // preserves the current hold or timer, but never extends its deadline.
+    server.stop();
+    recoverEthernet([] { serviceDoor(true); });
+    server.begin();
+  }
   delay(5);
 }
