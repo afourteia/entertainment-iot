@@ -10,8 +10,11 @@ constexpr uint8_t kRelayCount = 8;
 constexpr uint8_t kSlaveId = 0x06;
 constexpr uint32_t kRs485Baud = 9600;
 constexpr uint32_t kFrameIdleMs = 12;
+constexpr uint32_t kRelayRetryMs = 1000;
+constexpr uint8_t kDeviceFailure = 0x04;
 
 HardwareSerial rs485(1);
+bool relaysReady = false;
 
 uint16_t modbusCrc(const uint8_t *data, size_t length) {
   uint16_t crc = 0xFFFF;
@@ -61,22 +64,59 @@ void sendException(uint8_t functionCode, uint8_t exceptionCode) {
   sendFrame(response, 3);
 }
 
-void forceRelaysOff() {
-  Relay_CHxs_PinState(0x00);
-  for (uint8_t i = 0; i < kRelayCount; i++) {
-    Relay_Flag[i] = false;
+// An empty Wire.read() returns -1, indistinguishable from all eight relays
+// being on once narrowed to a byte. Keep errors separate from register data.
+bool readRelayRegister(uint8_t reg, uint8_t &value) {
+  Wire.beginTransmission(TCA9554_ADDRESS);
+  const bool queued = Wire.write(reg) == 1;
+  if (Wire.endTransmission() != 0 || !queued ||
+      Wire.requestFrom(TCA9554_ADDRESS, 1) != 1) {
+    return false;
   }
+  const int data = Wire.read();
+  if (data < 0) {
+    return false;
+  }
+  value = static_cast<uint8_t>(data);
+  return true;
 }
 
-void setRelay(uint8_t channel, bool state) {
-  if (channel < 1 || channel > kRelayCount) {
-    return;
+bool readRelayOutputs(uint8_t &outputs) {
+  uint8_t config;
+  if (!readRelayRegister(TCA9554_CONFIG_REG, config)) {
+    return false;
+  }
+  if (config != 0) {
+    // The expander can reset independently of the ESP32.
+    relaysReady = false;
+    return false;
+  }
+  return readRelayRegister(TCA9554_OUTPUT_REG, outputs);
+}
+
+bool initializeRelayOutputs() {
+  // Confirm the all-off latch before changing input pins to outputs.
+  uint8_t outputs;
+  return Relay_CHxs_PinState(0) &&
+         readRelayRegister(TCA9554_OUTPUT_REG, outputs) && outputs == 0 &&
+         Write_REG(TCA9554_CONFIG_REG, 0) == 0 &&
+         readRelayOutputs(outputs) && outputs == 0;
+}
+
+bool setRelay(uint8_t address, bool state) {
+  uint8_t outputs;
+  if (!relaysReady || !readRelayOutputs(outputs)) {
+    return false;
   }
 
-  if (Relay_Flag[channel - 1] != state) {
-    Relay_CHx(channel, state);
-    Relay_Flag[channel - 1] = state;
+  const uint8_t mask = 1U << address;
+  const uint8_t desired = state ? outputs | mask : outputs & ~mask;
+  if (desired == outputs) {
+    return true;
   }
+
+  return Relay_CHxs_PinState(desired) && readRelayOutputs(outputs) &&
+         outputs == desired;
 }
 
 void handleWriteSingleCoil(const uint8_t *request, size_t length) {
@@ -99,7 +139,10 @@ void handleWriteSingleCoil(const uint8_t *request, size_t length) {
     return;
   }
 
-  setRelay(address + 1, value == 0xFF00);
+  if (!setRelay(address, value == 0xFF00)) {
+    sendException(0x05, kDeviceFailure);
+    return;
+  }
   rs485.write(request, length);
   rs485.flush();
 }
@@ -125,12 +168,12 @@ void handleReadCoils(const uint8_t *request, size_t length) {
     return;
   }
 
-  uint8_t coilByte = 0;
-  for (uint8_t i = 0; i < quantity; i++) {
-    if (Relay_Flag[startAddress + i]) {
-      coilByte |= 1 << i;
-    }
+  uint8_t outputs;
+  if (!relaysReady || !readRelayOutputs(outputs)) {
+    sendException(0x01, kDeviceFailure);
+    return;
   }
+  const uint8_t coilByte = (outputs >> startAddress) & ((1U << quantity) - 1);
 
   uint8_t response[6] = {
       kSlaveId,
@@ -188,13 +231,18 @@ void setup() {
   Serial.begin(115200);
   GPIO_Init();
   I2C_Init();
-  Relay_Init();
-  forceRelaysOff();
+  relaysReady = initializeRelayOutputs();
+  Relay_StartFailureMonitor();
   rs485.begin(kRs485Baud, SERIAL_8N1, RXD1, TXD1);
   printf("Billiard child Modbus RTU slave started\r\n");
 }
 
 void loop() {
+  static uint32_t lastRetryMs = 0;
+  if (!relaysReady && millis() - lastRetryMs >= kRelayRetryMs) {
+    lastRetryMs = millis();
+    relaysReady = initializeRelayOutputs();
+  }
   pollRs485();
   delay(1);
 }
