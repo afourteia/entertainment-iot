@@ -5,8 +5,7 @@ void GPIO_Init() {
   pinMode(GPIO_PIN_RGB, OUTPUT);     // Initialize the control GPIO of RGB
   pinMode(GPIO_PIN_Buzzer, OUTPUT);  // Initialize the control GPIO of Buzzer
 
-  ledcSetup(PWM_Channel, Frequency, Resolution);
-  ledcAttachPin(GPIO_PIN_Buzzer, PWM_Channel);
+  ledcAttachChannel(GPIO_PIN_Buzzer, Frequency, Resolution, PWM_Channel);
   Set_Dutyfactor(0);                //0~100
 
   xTaskCreatePinnedToCore(
@@ -101,7 +100,7 @@ void Set_Dutyfactor(uint16_t dutyfactor)
   if(dutyfactor > Dutyfactor_MAX || dutyfactor < 0)
     printf("Set Backlight parameters in the range of 0 to %d \r\n",Dutyfactor_MAX);
   else{
-    ledcWrite(PWM_Channel, dutyfactor);
+    ledcWriteChannel(PWM_Channel, dutyfactor);
   }
 }
 void Buzzer_Open(void)
