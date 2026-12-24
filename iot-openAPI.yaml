@@ -22,6 +22,24 @@ tags:
   - name: Cinema Door
     description: Timed and keep-open door relay activation.
 paths:
+  /:
+    get:
+      tags:
+        - Cinema Door
+      summary: Get the cinema door heartbeat
+      description: The cinema door returns the same JSON as GET /status.
+      servers:
+        - url: http://{cinemaDoorIp}
+          variables:
+            cinemaDoorIp:
+              default: 192.168.1.101
+      responses:
+        "200":
+          description: Cinema door status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CinemaDoorHeartbeat"
   /status:
     get:
       tags:
@@ -68,6 +86,8 @@ paths:
                     ok: true
                     role: cinema-door
                     uptimeMs: 123456
+                    open: false
+                    keepOpen: false
   /relay:
     get:
       tags:
@@ -151,12 +171,13 @@ paths:
     get:
       tags:
         - Cinema Door
-      summary: Open the cinema door relay for a timed duration
+      summary: Turn relay 1 on for a timed duration or hold it on
       description: >
-        By default, opens relay channel 1 for the requested timed duration. Set
-        `keepOpen=true` to hold the relay open indefinitely. While keep-open mode is
-        active, regular `/open` requests leave it active. Send `keepOpen=false`
-        explicitly to clear keep-open mode and return the door to timed operation.
+        Set `keepOpen=true` to hold relay 1 on without a timer. Regular
+        `/open` requests preserve that hold. Send `keepOpen=false` to start
+        a timer. A reset clears timers and holds. On the ENC28J60 board
+        a brief Ethernet interruption preserves the current timer or hold.
+        A confirmed Ethernet watchdog fault clears both and turns the relay off.
       servers:
         - url: http://{cinemaDoorIp}
           variables:
@@ -178,9 +199,8 @@ paths:
           required: false
           schema:
             type: boolean
-            default: false
           example: true
-          description: Set true to hold relay channel 1 open indefinitely, or false to explicitly return to timed operation.
+          description: Set true to hold relay 1 on, or false to start a timer. Omitting the flag preserves an active hold.
       responses:
         "200":
           description: Door relay opened.
@@ -254,7 +274,7 @@ components:
           type: boolean
         keepOpen:
           type: boolean
-          description: True when the relay is being held open indefinitely.
+          description: True when the relay is held on without a timer.
         seconds:
           type: integer
           nullable: true
